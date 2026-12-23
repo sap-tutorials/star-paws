@@ -1,0 +1,26 @@
+[package]
+name = "star-paws-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "WebAssembly + WebGL2 3D arcade space shooter starring Kasimir the Cat and the SAP Developer Advocates"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+glam.workspace = true
+serde.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys.workspace = true
+serde_json.workspace = true
+wasm-bindgen.workspace = true
+web-sys.workspace = true

@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <title>Star Paws: Kasimir's Holiday Run — 3D WebAssembly Arcade</title>
+  <meta name="description" content="Pilot the Sleigh-Fighter Mk. IX as Kasimir the Cat alongside SAP Developer Advocate Co-Pilots in a high-speed Rust + WebAssembly 3D holiday space shooter!">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Star Paws: Kasimir's Holiday Run">
+  <meta property="og:description" content="A 3D Rust + WebAssembly Holiday Space Shooter starring Kasimir the Cat & the SAP Developer Advocates.">
+  <meta property="og:image" content="/assets/og-preview.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" type="image/png" href="/assets/favicon.png?v=v42">
+  <link rel="stylesheet" href="/styles.css?v=v42">
+</head>
+<body>
+  <canvas id="game-canvas"></canvas>
+
+  <!-- Active Flight Telemetry HUD -->
+  <header id="top-bar" class="hidden">
+    <div id="hud-left" class="hud-cluster">
+      <img id="hud-kasimir-icon" src="/assets/ui/kasimir_emblem.webp" alt="Kasimir">
+      <div class="bars-col">
+        <div class="bar-row">
+          <span class="bar-label">SHIELD</span>
+          <div class="bar-track"><div id="shield-fill" class="bar-fill" style="width:100%"></div></div>
+        </div>
+        <div class="bar-row">
+          <span class="bar-label">BOOST</span>
+          <div class="bar-track"><div id="boost-fill" class="bar-fill" style="width:100%"></div></div>
+        </div>
+        <div class="weapon-badges">
+          <span id="weapon-pill" class="pill">LV.1 PEPPERMINT</span>
+          <span id="torpedo-pill" class="pill">TORPEDO 0%</span>
+          <span id="aegis-pill" class="pill aegis hidden">AEGIS READY</span>
+        </div>
+      </div>
+    </div>
+
+    <div id="hud-right" class="hud-cluster">
+      <div class="stat-box">
+        <div class="stat-label">Gifts Saved</div>
+        <div id="gifts-val" class="stat-val gifts">0</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-label">Score</div>
+        <div id="score-val" class="stat-val">0</div>
+      </div>
+      <button id="btn-hud-mute" class="icon-btn" type="button" title="Toggle Audio">🔊</button>
+      <button id="btn-hud-hangar" class="icon-btn" type="button" title="Return to Hangar">Hangar</button>
+    </div>
+  </header>
+
+  <!-- Boss Health Bar -->
+  <div id="boss-hud" class="hud-cluster hidden">
+    <div id="boss-label" class="boss-title">MECHA-KRAMPUS DREADNOUGHT • 3 SHIELD CRYSTALS ACTIVE</div>
+    <div class="bar-track"><div id="boss-fill" class="bar-fill" style="width:100%"></div></div>
+  </div>
+
+  <!-- Sector Banner -->
+  <div id="sector-banner" class="hidden">
+    <h2 id="sector-title">SECTOR 1</h2>
+    <p id="sector-subtitle">Defend the Holiday Gift Convoy!</p>
+  </div>
+
+  <!-- 2D Targeting Reticle & Enemy Lead-Snap Diamond -->
+  <div id="aim-reticle" class="hidden"></div>
+  <div id="target-bracket" class="hidden"></div>
+
+  <!-- Bottom Holographic Co-Pilot Comms Transmission Window -->
+  <aside id="comms-box" class="hidden" aria-live="polite">
+    <div class="comms-portrait-wrap">
+      <img id="comms-portrait" src="/assets/copilots/thomas_jung.webp" alt="Co-Pilot">
+      <div class="scanlines"></div>
+    </div>
+    <div class="comms-body">
+      <div id="comms-header" class="comms-header">TRANSMISSION // CAPITAN STAR-ARCHITECT</div>
+      <p id="comms-text">Sleigh-Fighter systems nominal, Kasimir!</p>
+    </div>
+  </aside>
+
+  <!-- Mobile / Tablet Virtual Touch Controls -->
+  <div id="touch-controls" class="hidden">
+    <div id="touch-stick-zone">
+      <div id="touch-stick-nub"></div>
+    </div>
+    <div id="touch-btn-cluster">
+      <button id="tbtn-fire" class="touch-btn active" type="button">AUTO<br>FIRE</button>
+      <button id="tbtn-torpedo" class="touch-btn" type="button">HOLD<br>LOCK</button>
+      <button id="tbtn-roll" class="touch-btn" type="button">BARREL<br>ROLL</button>
+      <button id="tbtn-boost" class="touch-btn" type="button">HYPER<br>BOOST</button>
+    </div>
+  </div>
+
+  <!-- Pre-Flight Hangar & Co-Pilot Select Screen -->
+  <section id="hangar-screen">
+    <div class="hangar-header">
+      <div class="brand-block">
+        <img src="/assets/ui/kasimir_emblem.webp" alt="Kasimir the Cat">
+        <div>
+          <h1>STAR PAWS: KASIMIR'S HOLIDAY RUN</h1>
+          <p>3D Rust + WebAssembly Holiday Gift • Starring Kasimir &amp; the SAP Developer Advocates</p>
+        </div>
+      </div>
+      <div style="display:flex; gap:8px;">
+        <button id="btn-manual" class="icon-btn" type="button">Flight Manual &amp; Scores</button>
+        <button id="btn-touch-toggle" class="icon-btn" type="button">Touch Pad: Auto</button>
+        <button id="btn-mute" class="icon-btn" type="button">🔊 Audio</button>
+        <button id="btn-fullscreen" class="icon-btn" type="button">⛶ Fullscreen</button>
+      </div>
+    </div>
+
+    <div class="hangar-bottom">
+      <div id="spotlight-card" class="spotlight-card">
+        <div class="spot-top">
+          <img id="spot-portrait" src="/assets/copilots/thomas_jung.webp" alt="Selected Co-Pilot">
+          <div>
+            <div id="spot-callsign" class="spot-callsign">CAPitan Star-Architect</div>
+            <h2 id="spot-name">Thomas Jung</h2>
+          </div>
+        </div>
+        <div class="buff-panel">
+          <div id="spot-buff-title">Full-Stack Sleigh Command</div>
+          <p id="spot-buff-desc">+15% Blaster Damage, +15% Shield Regen &amp; +25% Gift Magnet</p>
+        </div>
+        <button id="btn-retro-skin" class="retro-btn hidden" type="button">🕹️ Mode: Modern HD (Click for NES / Atari!)</button>
+        <button id="btn-launch" class="launch-btn" type="button">🚀 Launch Sleigh-Fighter</button>
+      </div>
+
+      <div class="roster-panel">
+        <div class="roster-title">
+          <span>Choose Your Developer Advocate Co-Pilot (21 Wingmen)</span>
+          <span id="loading-status">Loading 3D Fleet...</span>
+        </div>
+        <div id="copilot-grid"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Victory / Game Over Debrief Modal -->
+  <div id="debrief-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h2 id="debrief-title">HOLIDAY CONVOY SAVED!</h2>
+      <p id="debrief-sub" style="color:var(--text-dim); margin:0;">Kasimir &amp; Co-Pilot cleared the sector!</p>
+      <div class="debrief-hero-row">
+        <img src="/assets/ui/kasimir_emblem.webp" alt="Kasimir">
+        <div id="debrief-rank" class="rank-badge">S</div>
+        <img id="debrief-copilot-img" src="/assets/copilots/thomas_jung.webp" alt="Co-Pilot">
+      </div>
+      <p id="debrief-stats" style="font-weight:800; font-size:1.05rem; margin:8px 0;"></p>
+      <div class="modal-actions">
+        <button id="btn-retry" class="launch-btn" type="button">Fly Again</button>
+        <button id="btn-share-card" class="icon-btn" type="button">📸 Download Holiday Pilot Card</button>
+        <button id="btn-back-hangar" class="icon-btn" type="button">Change Co-Pilot</button>
+      </div>
+      <div id="debrief-leaderboard" class="leaderboard-list"></div>
+    </div>
+  </div>
+
+  <!-- Flight Manual & Hall of Fame Modal -->
+  <div id="manual-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h2>Flight Manual &amp; Hall of Fame</h2>
+      <div style="text-align:left; font-size:0.88rem; line-height:1.55; color:var(--text-dim);">
+        <p><strong style="color:var(--gold);">Mission:</strong> Mecha-Krampus is ambushing the Holiday Gift Convoy! Fly through 3 cosmic sectors, collect spinning <strong>Candy Canes</strong> to upgrade blasters, blast <strong>Krampus Gift-Grapplers</strong> before their green tractor beams tow gifts away, and shatter the Dreadnought's 3 Shield Crystals!</p>
+        <p><strong style="color:var(--cyan);">Desktop Controls:</strong><br>
+          • <strong>Mouse</strong> or <strong>WASD / Arrows</strong>: Steer &amp; Aim Sleigh-Fighter<br>
+          • <strong>Left Click / Space</strong>: Fire Holiday Blasters<br>
+          • <strong>Hold Right Click / Shift</strong>: Charge Multi-Lock Homing Star-Torpedo (release to fire!)<br>
+          • <strong>E / Middle Click / Double-Tap A or D</strong>: <strong>Barrel Roll</strong> (deflects enemy plasma!)<br>
+          • <strong>F / W</strong>: Hyper-Boost &nbsp;|&nbsp; <strong>Q</strong>: Brake</p>
+        <p><strong style="color:var(--holly);">Mobile &amp; Gamepad:</strong> Drag the left virtual thumbstick to fly; Auto-Fire is enabled automatically on touch screens, with dedicated Lock-Torpedo, Barrel-Roll, and Boost buttons on the right!</p>
+      </div>
+      <div id="manual-leaderboard" class="leaderboard-list"></div>
+      <div class="modal-actions">
+        <button id="btn-close-manual" class="launch-btn" type="button">Back to Hangar</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js?v=v42"></script>
+</body>
+</html>

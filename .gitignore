@@ -1,0 +1,10 @@
+/target
+/dist
+/mta_archives
+/site/static/pkg
+default-env.json
+default-env-admin.json
+.cdsrc-private.json
+.env
+*.mtar
+mta.yaml.bak

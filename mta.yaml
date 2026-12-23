@@ -1,0 +1,46 @@
+_schema-version: "3.3.0"
+ID: star-paws
+version: 0.1.0
+description: "Star Paws: Kasimir's Holiday Run — Standalone pure-Rust + WebAssembly 3D Space Shooter on SAP BTP"
+
+parameters:
+  enable-parallel-deployments: true
+  cloud-logging-service-name: tutorials-cloud-logging
+
+modules:
+  - name: star-paws
+    type: custom
+    path: .
+    parameters:
+      buildpack: binary_buildpack
+      stack: cflinuxfs5
+      memory: 64M
+      disk-quota: 128M
+      instances: 1
+      command: chmod +x ./star-paws-btp && exec ./star-paws-btp
+      health-check-type: http
+      health-check-http-endpoint: /health/ready
+      health-check-invocation-timeout: 5
+      readiness-health-check-type: http
+      readiness-health-check-http-endpoint: /health/ready
+    properties:
+      RUST_LOG: "star_paws_btp=info,sap_xs_router=info,sap_btp_env=info,sap_btp_observability=info"
+      LOG_FORMAT: json
+    provides:
+      - name: star-paws-web
+        properties:
+          url: ${default-url}
+    build-parameters:
+      builder: custom
+      commands:
+        - bash scripts/build-mta.sh
+      build-result: dist
+    requires:
+      - name: tutorials-cloud-logging
+
+resources:
+  - name: tutorials-cloud-logging
+    type: org.cloudfoundry.existing-service
+    optional: true
+    parameters:
+      service-name: ${cloud-logging-service-name}

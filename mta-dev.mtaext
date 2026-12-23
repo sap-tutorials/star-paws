@@ -1,0 +1,13 @@
+_schema-version: "3.3.0"
+ID: star-paws.dev
+extends: star-paws
+version: 0.1.0
+
+modules:
+  - name: star-paws
+    parameters:
+      instances: 1
+      memory: 64M
+      disk-quota: 128M
+      routes:
+        - route: star-paws-dev.cfapps.eu10-005.hana.ondemand.com

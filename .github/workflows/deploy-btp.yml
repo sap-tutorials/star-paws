@@ -1,0 +1,104 @@
+name: Deploy to SAP BTP Cloud Foundry
+
+on:
+  workflow_dispatch:
+    inputs:
+      space:
+        description: "Target Cloud Foundry space in tutorial-system org"
+        required: true
+        default: "prod"
+        type: choice
+        options:
+          - prod
+          - dev
+      deploy:
+        description: "Deploy to BTP after building .mtar (requires CF_USERNAME / CF_PASSWORD in GitHub Environment)"
+        required: true
+        default: true
+        type: boolean
+
+env:
+  CARGO_TERM_COLOR: always
+  CF_API: https://api.cf.eu10-005.hana.ondemand.com
+  CF_ORG: tutorial-system
+
+jobs:
+  build-mtar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown, x86_64-unknown-linux-musl
+      - name: Install musl-tools and mbt
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          npm install -g mbt
+      - name: Install wasm-bindgen-cli (0.2.130) and wasm-opt
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.130,wasm-opt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mtar
+      - name: Package star-paws .mtar archive
+        run: |
+          mbt build -t mta_archives
+          ls -lh mta_archives/star-paws_0.1.0.mtar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: star-paws-mtar
+          path: |
+            mta_archives/star-paws_0.1.0.mtar
+            mta-prod.mtaext
+            mta-dev.mtaext
+          retention-days: 14
+
+  deploy-cf:
+    if: ${{ inputs.deploy }}
+    needs: build-mtar
+    runs-on: ubuntu-latest
+    environment: btp-${{ inputs.space }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: star-paws-mtar
+          path: deploy
+      - name: Install Cloud Foundry CLI v8 + multiapps plugin
+        run: |
+          wget -q -O - https://packages.cloudfoundry.org/debian/cli.cloudfoundry.org.key | sudo gpg --dearmor -o /usr/share/keyrings/cli.cloudfoundry.org.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cli.cloudfoundry.org.gpg] https://packages.cloudfoundry.org/debian stable main" | sudo tee /etc/apt/sources.list.d/cloudfoundry-cli.list
+          sudo apt-get update && sudo apt-get install -y cf8-cli
+          cf install-plugin multiapps -f
+      - name: Authenticate & Deploy Blue-Green to ${{ env.CF_ORG }} / ${{ inputs.space }}
+        env:
+          CF_USERNAME: ${{ secrets.CF_USERNAME }}
+          CF_PASSWORD: ${{ secrets.CF_PASSWORD }}
+          CF_ORIGIN: ${{ secrets.CF_ORIGIN }}
+        run: |
+          if [ -z "${CF_USERNAME}" ] || [ -z "${CF_PASSWORD}" ]; then
+            echo "::error::Missing CF_USERNAME or CF_PASSWORD secret in GitHub Environment btp-${{ inputs.space }}"
+            exit 1
+          fi
+          ORIGIN_ARGS=()
+          if [ -n "${CF_ORIGIN}" ]; then
+            ORIGIN_ARGS=(--origin "${CF_ORIGIN}")
+          fi
+          cf api "${CF_API}"
+          cf auth "${CF_USERNAME}" "${CF_PASSWORD}" "${ORIGIN_ARGS[@]}"
+          cf target -o "${CF_ORG}" -s "${{ inputs.space }}"
+          cf deploy deploy/star-paws_0.1.0.mtar \
+            -e "deploy/mta-${{ inputs.space }}.mtaext" \
+            --strategy blue-green \
+            --skip-testing-phase \
+            -f
+      - name: Post-deploy HTTP readiness smoke gate
+        run: |
+          if [ "${{ inputs.space }}" = "prod" ]; then
+            APP_URL="https://star-paws.cfapps.eu10-005.hana.ondemand.com"
+          else
+            APP_URL="https://star-paws-dev.cfapps.eu10-005.hana.ondemand.com"
+          fi
+          curl --fail --silent --show-error --retry 5 --retry-delay 3 "${APP_URL}/health/ready"
+          echo ""
+          echo "Verified live Star Paws deployment at ${APP_URL}"

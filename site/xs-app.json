@@ -1,0 +1,54 @@
+{
+  "authenticationMethod": "none",
+  "websockets": { "enabled": false },
+  "responseHeaders": [
+    {
+      "name": "Content-Security-Policy",
+      "value": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
+    },
+    {
+      "name": "X-Content-Type-Options",
+      "value": "nosniff"
+    },
+    {
+      "name": "Referrer-Policy",
+      "value": "strict-origin-when-cross-origin"
+    },
+    {
+      "name": "Permissions-Policy",
+      "value": "camera=(), microphone=(), geolocation=(), gamepad=(self), fullscreen=(self)"
+    }
+  ],
+  "errorPage": [
+    { "status": 404, "file": "static/404.html" }
+  ],
+  "routes": [
+    {
+      "source": "^/pkg/(.*)$",
+      "target": "/pkg/$1",
+      "localDir": "static",
+      "authenticationType": "none",
+      "cacheControl": "public, no-cache"
+    },
+    {
+      "source": "^/assets/(.*)$",
+      "target": "/assets/$1",
+      "localDir": "static",
+      "authenticationType": "none",
+      "cacheControl": "public, no-cache"
+    },
+    {
+      "source": "^/(index\\.html)?$",
+      "target": "/index.html",
+      "localDir": "static",
+      "authenticationType": "none",
+      "cacheControl": "no-cache"
+    },
+    {
+      "source": "^(.*)$",
+      "localDir": "static",
+      "authenticationType": "none",
+      "cacheControl": "public, no-cache"
+    }
+  ]
+}
