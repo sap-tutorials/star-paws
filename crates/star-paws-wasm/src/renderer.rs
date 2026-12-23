@@ -1,12 +1,13 @@
 //! Safe WebGL2 (`#version 300 es`) 3D Space Renderer (`#![forbid(unsafe_code)]`).
 //!
 //! Pipeline:
-//! 1. Offscreen `RGBA8` + `DEPTH_COMPONENT24` Scene FBO (100% core WebGL2 mobile/desktop safe)
+//! 1. Offscreen 4x Hardware-MSAA `RGBA8` + `DEPTH_COMPONENT24` Scene FBO (with single-sample fallback)
 //!    - Pass 1a: Ray-cast Cosmic Nebula, Ringed Holiday Planet & Starfield Skybox
-//!    - Pass 1b: Opaque `SPMS v2` UV-Textured + GGX PBR + Nebula-IBL + Micro-Bump 3D Models
+//!    - Pass 1b: Opaque `SPMS v2` UV-Textured + Stylized Cartoon Cel/PBR + Nebula-IBL 3D Models
 //!    - Pass 1c: Translucent Crystal Canopy / Shield Aura & Additive GPU-Instanced 3D Streaks
+//!    - Hardware `blitFramebuffer` MSAA resolve into `scene_tex`
 //! 2. Quarter-res Bright-Pass + Separable Gaussian Bloom FBOs
-//! 3. Final Composite + ACES Tone Curve + Optional Thomas Grassl NES / Atari 2600 CRT Filter!
+//! 3. Final Composite + Crisp FXAA (Modern HD) + Optional Thomas Grassl NES / Atari 2600 CRT Filter!
 
 use glam::{Mat4, Vec3};
 use web_sys::{
@@ -72,9 +73,12 @@ struct RenderTargets {
     height: i32,
     bloom_w: i32,
     bloom_h: i32,
+    scene_msaa_fbo: Option<WebGlFramebuffer>,
+    scene_msaa_color: Option<WebGlRenderbuffer>,
+    scene_msaa_depth: Option<WebGlRenderbuffer>,
     scene_fbo: WebGlFramebuffer,
     scene_tex: WebGlTexture,
-    scene_depth: WebGlRenderbuffer,
+    scene_depth: Option<WebGlRenderbuffer>,
     bloom_fbo_a: WebGlFramebuffer,
     bloom_tex_a: WebGlTexture,
     bloom_fbo_b: WebGlFramebuffer,
@@ -132,7 +136,7 @@ impl GlRenderer {
             gl.get_parameter(MAX_TEXTURE_MAX_ANISOTROPY_EXT)
                 .ok()
                 .and_then(|v| v.as_f64())
-                .map_or(1.0, |v| (v as f32).clamp(1.0, 8.0))
+                .map_or(1.0, |v| (v as f32).clamp(1.0, 16.0))
         } else {
             1.0
         };
@@ -354,9 +358,14 @@ impl GlRenderer {
         let inv_sky_vp = (proj * rot_only_view).inverse();
 
         // -----------------------------------------------------------------
-        // PASS 1: Render 3D Scene into Offscreen Scene FBO
+        // PASS 1: Render 3D Scene into Hardware-MSAA Offscreen Scene FBO
         // -----------------------------------------------------------------
-        gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&self.targets.scene_fbo));
+        let draw_fbo = self
+            .targets
+            .scene_msaa_fbo
+            .as_ref()
+            .unwrap_or(&self.targets.scene_fbo);
+        gl.bind_framebuffer(GL::FRAMEBUFFER, Some(draw_fbo));
         gl.viewport(0, 0, w, h);
         gl.depth_mask(true);
         gl.clear_color(0.02, 0.03, 0.07, 1.0);
@@ -420,6 +429,13 @@ impl GlRenderer {
         self.draw_streaks(&view_proj, world.camera_pos, &world.streak_cmds);
         gl.depth_mask(true);
         gl.disable(GL::BLEND);
+
+        // Hardware-resolve 4x MSAA scene FBO into scene_tex for bloom & composite
+        if let Some(msaa_fbo) = self.targets.scene_msaa_fbo.as_ref() {
+            gl.bind_framebuffer(GL::READ_FRAMEBUFFER, Some(msaa_fbo));
+            gl.bind_framebuffer(GL::DRAW_FRAMEBUFFER, Some(&self.targets.scene_fbo));
+            gl.blit_framebuffer(0, 0, w, h, 0, 0, w, h, GL::COLOR_BUFFER_BIT, GL::NEAREST);
+        }
 
         // -----------------------------------------------------------------
         // PASS 2: Quarter-Res Bright-Pass Extract + Gaussian Bloom Blur
@@ -662,12 +678,6 @@ fn create_color_tex(gl: &GL, w: i32, h: i32) -> Result<WebGlTexture, String> {
 
 fn create_render_targets(gl: &GL, width: i32, height: i32) -> Result<RenderTargets, String> {
     let scene_tex = create_color_tex(gl, width, height)?;
-    let scene_depth = gl
-        .create_renderbuffer()
-        .ok_or_else(|| "create depth RBO failed".to_string())?;
-    gl.bind_renderbuffer(GL::RENDERBUFFER, Some(&scene_depth));
-    gl.renderbuffer_storage(GL::RENDERBUFFER, GL::DEPTH_COMPONENT24, width, height);
-
     let scene_fbo = gl
         .create_framebuffer()
         .ok_or_else(|| "create scene FBO failed".to_string())?;
@@ -679,12 +689,82 @@ fn create_render_targets(gl: &GL, width: i32, height: i32) -> Result<RenderTarge
         Some(&scene_tex),
         0,
     );
-    gl.framebuffer_renderbuffer(
-        GL::FRAMEBUFFER,
-        GL::DEPTH_ATTACHMENT,
-        GL::RENDERBUFFER,
-        Some(&scene_depth),
-    );
+
+    // Query WebGL2 hardware MSAA sample support (target 4x MSAA; safe fallback if <= 1 or incomplete)
+    let max_samples = gl
+        .get_parameter(GL::MAX_SAMPLES)
+        .ok()
+        .and_then(|v| v.as_f64())
+        .map_or(0, |v| v as i32);
+    let msaa_samples = max_samples.clamp(0, 4);
+
+    let mut scene_msaa_fbo = None;
+    let mut scene_msaa_color = None;
+    let mut scene_msaa_depth = None;
+    let mut scene_depth = None;
+
+    if msaa_samples >= 2
+        && let (Some(mfbo), Some(mcol), Some(mdep)) = (
+            gl.create_framebuffer(),
+            gl.create_renderbuffer(),
+            gl.create_renderbuffer(),
+        )
+    {
+        gl.bind_renderbuffer(GL::RENDERBUFFER, Some(&mcol));
+        gl.renderbuffer_storage_multisample(
+            GL::RENDERBUFFER,
+            msaa_samples,
+            GL::RGBA8,
+            width,
+            height,
+        );
+        gl.bind_renderbuffer(GL::RENDERBUFFER, Some(&mdep));
+        gl.renderbuffer_storage_multisample(
+            GL::RENDERBUFFER,
+            msaa_samples,
+            GL::DEPTH_COMPONENT24,
+            width,
+            height,
+        );
+        gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&mfbo));
+        gl.framebuffer_renderbuffer(
+            GL::FRAMEBUFFER,
+            GL::COLOR_ATTACHMENT0,
+            GL::RENDERBUFFER,
+            Some(&mcol),
+        );
+        gl.framebuffer_renderbuffer(
+            GL::FRAMEBUFFER,
+            GL::DEPTH_ATTACHMENT,
+            GL::RENDERBUFFER,
+            Some(&mdep),
+        );
+        if gl.check_framebuffer_status(GL::FRAMEBUFFER) == GL::FRAMEBUFFER_COMPLETE {
+            scene_msaa_fbo = Some(mfbo);
+            scene_msaa_color = Some(mcol);
+            scene_msaa_depth = Some(mdep);
+        } else {
+            gl.delete_framebuffer(Some(&mfbo));
+            gl.delete_renderbuffer(Some(&mcol));
+            gl.delete_renderbuffer(Some(&mdep));
+        }
+    }
+
+    if scene_msaa_fbo.is_none() {
+        let depth_rbo = gl
+            .create_renderbuffer()
+            .ok_or_else(|| "create depth RBO failed".to_string())?;
+        gl.bind_renderbuffer(GL::RENDERBUFFER, Some(&depth_rbo));
+        gl.renderbuffer_storage(GL::RENDERBUFFER, GL::DEPTH_COMPONENT24, width, height);
+        gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&scene_fbo));
+        gl.framebuffer_renderbuffer(
+            GL::FRAMEBUFFER,
+            GL::DEPTH_ATTACHMENT,
+            GL::RENDERBUFFER,
+            Some(&depth_rbo),
+        );
+        scene_depth = Some(depth_rbo);
+    }
 
     let bloom_w = (width / 3).max(32);
     let bloom_h = (height / 3).max(32);
@@ -720,6 +800,9 @@ fn create_render_targets(gl: &GL, width: i32, height: i32) -> Result<RenderTarge
         height,
         bloom_w,
         bloom_h,
+        scene_msaa_fbo,
+        scene_msaa_color,
+        scene_msaa_depth,
         scene_fbo,
         scene_tex,
         scene_depth,
@@ -731,9 +814,20 @@ fn create_render_targets(gl: &GL, width: i32, height: i32) -> Result<RenderTarge
 }
 
 fn destroy_render_targets(gl: &GL, rt: &RenderTargets) {
+    if let Some(fbo) = rt.scene_msaa_fbo.as_ref() {
+        gl.delete_framebuffer(Some(fbo));
+    }
+    if let Some(rbo) = rt.scene_msaa_color.as_ref() {
+        gl.delete_renderbuffer(Some(rbo));
+    }
+    if let Some(rbo) = rt.scene_msaa_depth.as_ref() {
+        gl.delete_renderbuffer(Some(rbo));
+    }
     gl.delete_framebuffer(Some(&rt.scene_fbo));
     gl.delete_texture(Some(&rt.scene_tex));
-    gl.delete_renderbuffer(Some(&rt.scene_depth));
+    if let Some(rbo) = rt.scene_depth.as_ref() {
+        gl.delete_renderbuffer(Some(rbo));
+    }
     gl.delete_framebuffer(Some(&rt.bloom_fbo_a));
     gl.delete_texture(Some(&rt.bloom_tex_a));
     gl.delete_framebuffer(Some(&rt.bloom_fbo_b));
@@ -960,20 +1054,8 @@ void main() {
     float emissive = v_pbr.z;
     float ao = clamp(v_pbr.w, 0.30, 1.0);
 
-    // Subtle crisp micro-bump from texture detail (panel seams, rivets, fur, craters)
-    float lum = dot(tex_srgb, vec3(0.299, 0.587, 0.114));
-    vec3 dpdx = dFdx(v_world_pos);
-    vec3 dpdy = dFdy(v_world_pos);
-    float dhdx = dFdx(lum);
-    float dhdy = dFdy(lum);
-
-    vec3 N0 = normalize(v_world_norm);
-    vec3 r1 = cross(dpdy, N0);
-    vec3 r2 = cross(N0, dpdx);
-    float det = dot(dpdx, r1);
-    vec3 surf_grad = sign(det) * (dhdx * r1 + dhdy * r2);
-    float bump_strength = 0.065 * (1.0 - emissive);
-    vec3 N = normalize(abs(det) > 1e-7 ? (N0 - bump_strength * surf_grad / max(abs(det), 1e-4)) : N0);
+    // Smooth interpolated vertex normal (no 2x2 quad dFdx/dFdy derivative bump shimmer!)
+    vec3 N = normalize(v_world_norm);
 
     vec3 V = normalize(u_cam_pos - v_world_pos);
     float NdotV = max(dot(N, V), 0.001);
@@ -986,7 +1068,7 @@ void main() {
 
     vec3 F0 = mix(vec3(0.035), albedo, metallic);
 
-    // Stylized Cartoon-Arcade Cel + PBR Lighting (crisp colors, comic ink silhouette edge, zero wash-out!)
+    // Stylized Cartoon-Arcade Cel + PBR Lighting (crisp colors, clean silhouette edge, zero wash-out!)
     vec3 H1 = normalize(V + L1);
     float NdotL1 = dot(N, L1) * 0.5 + 0.5;
     float cel_band = mix(
@@ -1006,8 +1088,8 @@ void main() {
     vec3 env_spec_col = sample_nebula_env(R, u_sector);
     vec3 ibl_spec = env_spec_col * F0 * metallic * (1.0 - roughness * 0.75) * 0.22;
 
-    // Subtle dark comic-book ink silhouette outline on grazing edges (matching Superhero portraits!)
-    float ink_edge = mix(0.28, 1.0, smoothstep(0.11, 0.25, NdotV));
+    // Smooth dark comic-book ink silhouette outline on grazing edges (matching Superhero portraits!)
+    float ink_edge = mix(0.36, 1.0, smoothstep(0.10, 0.28, NdotV));
     ink_edge = mix(ink_edge, 1.0, emissive);
 
     vec3 linear_col = ((direct + ibl_spec) * ao * ink_edge)
@@ -1117,6 +1199,52 @@ uniform vec2 u_resolution;
 uniform int u_retro_mode;
 uniform float u_time;
 
+float luma(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+// Lightweight crisp FXAA pass on top of 4x MSAA to polish shader/specular/ink edges without blurring textures
+vec3 sample_scene_fxaa(vec2 uv, vec2 inv_res) {
+    vec3 rgb_m  = texture(u_scene, uv).rgb;
+    vec3 rgb_nw = texture(u_scene, uv + vec2(-1.0, -1.0) * inv_res).rgb;
+    vec3 rgb_ne = texture(u_scene, uv + vec2( 1.0, -1.0) * inv_res).rgb;
+    vec3 rgb_sw = texture(u_scene, uv + vec2(-1.0,  1.0) * inv_res).rgb;
+    vec3 rgb_se = texture(u_scene, uv + vec2( 1.0,  1.0) * inv_res).rgb;
+
+    float l_m  = luma(rgb_m);
+    float l_nw = luma(rgb_nw);
+    float l_ne = luma(rgb_ne);
+    float l_sw = luma(rgb_sw);
+    float l_se = luma(rgb_se);
+
+    float l_min = min(l_m, min(min(l_nw, l_ne), min(l_sw, l_se)));
+    float l_max = max(l_m, max(max(l_nw, l_ne), max(l_sw, l_se)));
+    float l_range = l_max - l_min;
+    if (l_range < max(0.055, l_max * 0.14)) {
+        return rgb_m;
+    }
+
+    vec2 dir;
+    dir.x = -((l_nw + l_ne) - (l_sw + l_se));
+    dir.y =  ((l_nw + l_sw) - (l_ne + l_se));
+
+    float dir_reduce = max((l_nw + l_ne + l_sw + l_se) * 0.03125, 0.0078125);
+    float rcp_dir_min = 1.0 / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
+    dir = clamp(dir * rcp_dir_min, vec2(-6.0), vec2(6.0)) * inv_res;
+
+    vec3 rgb_a = 0.5 * (
+        texture(u_scene, uv + dir * (1.0 / 3.0 - 0.5)).rgb +
+        texture(u_scene, uv + dir * (2.0 / 3.0 - 0.5)).rgb
+    );
+    vec3 rgb_b = rgb_a * 0.5 + 0.25 * (
+        texture(u_scene, uv + dir * -0.5).rgb +
+        texture(u_scene, uv + dir *  0.5).rgb
+    );
+
+    float l_b = luma(rgb_b);
+    return (l_b < l_min || l_b > l_max) ? rgb_a : rgb_b;
+}
+
 void main() {
     vec2 uv = v_uv;
 
@@ -1133,7 +1261,9 @@ void main() {
         uv = (floor(uv * grid) + 0.5) / grid;
     }
 
-    vec3 scene = texture(u_scene, uv).rgb;
+    vec3 scene = (u_retro_mode == 0)
+        ? sample_scene_fxaa(uv, 1.0 / max(u_resolution, vec2(1.0)))
+        : texture(u_scene, uv).rgb;
     vec3 bloom = texture(u_bloom, uv).rgb;
     vec3 col = scene + bloom * 0.38;
 

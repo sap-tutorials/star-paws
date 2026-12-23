@@ -130,7 +130,7 @@ mod wasm_api {
 
             let ctx_opts = js_sys::Object::new();
             let _ = js_sys::Reflect::set(&ctx_opts, &"alpha".into(), &false.into());
-            let _ = js_sys::Reflect::set(&ctx_opts, &"antialias".into(), &false.into());
+            let _ = js_sys::Reflect::set(&ctx_opts, &"antialias".into(), &true.into());
             let _ = js_sys::Reflect::set(
                 &ctx_opts,
                 &"powerPreference".into(),
@@ -442,6 +442,33 @@ mod tests {
             assert!(
                 ic >= 36 && ic % 3 == 0,
                 "{slug} should have triangle indices"
+            );
+
+            // Verify outward CCW winding (positive signed volume) so meshes never render inside-out!
+            let mut pos = Vec::with_capacity(vc as usize);
+            for i in 0..(vc as usize) {
+                let off = 16 + i * 36;
+                let x = f32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+                let y = f32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap());
+                let z = f32::from_le_bytes(data[off + 8..off + 12].try_into().unwrap());
+                pos.push([x as f64, y as f64, z as f64]);
+            }
+            let idx_base = 16 + (vc as usize) * 36;
+            let mut signed_vol = 0.0_f64;
+            for t in 0..(ic as usize / 3) {
+                let ioff = idx_base + t * 12;
+                let i0 = u32::from_le_bytes(data[ioff..ioff + 4].try_into().unwrap()) as usize;
+                let i1 = u32::from_le_bytes(data[ioff + 4..ioff + 8].try_into().unwrap()) as usize;
+                let i2 = u32::from_le_bytes(data[ioff + 8..ioff + 12].try_into().unwrap()) as usize;
+                let (p0, p1, p2) = (pos[i0], pos[i1], pos[i2]);
+                signed_vol += (p0[0] * (p1[1] * p2[2] - p1[2] * p2[1])
+                    - p0[1] * (p1[0] * p2[2] - p1[2] * p2[0])
+                    + p0[2] * (p1[0] * p2[1] - p1[1] * p2[0]))
+                    / 6.0;
+            }
+            assert!(
+                signed_vol > 0.0,
+                "{slug} has inverted winding (signed_vol={signed_vol:.4})"
             );
         }
     }

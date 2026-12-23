@@ -73,28 +73,60 @@ def clamp_u8(x: float) -> int:
     return max(0, min(255, int(round(x * 255.0))))
 
 
-def tile_uv_from_01(tile: tuple[int, int], su: float, sv: float, pad: float = 0.06) -> tuple[float, float]:
-    """Map local (su, sv) in [0,1] into a padded 256x256 cell of a 4x4 1024x1024 atlas.
+ATLAS_PAD = 16.0 / 512.0  # Matches PAD_PX=16 (480px inner periodic region) in generate_textures.py
+
+
+def tile_uv_from_01(tile: tuple[int, int], su: float, sv: float, pad: float = ATLAS_PAD) -> tuple[float, float]:
+    """Map local (su, sv) in [0,1] into a padded 512x512 cell of a 4x4 2048x2048 atlas.
     Returns Blender UV (u, v_blender) where v_blender = 1.0 - v_webgl!
     """
     col, row = tile
-    su_w = su - math.floor(su) if (su < 0.0 or su > 1.0) else su
-    sv_w = sv - math.floor(sv) if (sv < 0.0 or sv > 1.0) else sv
+    su_w = max(0.0, min(1.0, su))
+    sv_w = max(0.0, min(1.0, sv))
     inner = 1.0 - 2.0 * pad
     u = (col + pad + su_w * inner) * 0.25
     v_webgl = (row + pad + sv_w * inner) * 0.25
     return (u, 1.0 - v_webgl)
 
 
-def triplanar_uv(co: Vector, n: Vector, scale: float = 0.45) -> tuple[float, float]:
+def _fit_axis_01(vals: list[float]) -> list[float]:
+    """Shift a face's raw UV coordinates into [0, 1] continuously with ZERO backward wrap jumps."""
+    lo = min(vals)
+    hi = max(vals)
+    span = hi - lo
+    if span <= 1e-6:
+        f = lo - math.floor(lo)
+        return [f for _ in vals]
+    if span >= 1.0:
+        return [(v - lo) / span for v in vals]
+    base = math.floor(lo)
+    if hi - base <= 1.0:
+        return [v - base for v in vals]
+    # Face straddles an integer boundary; place cleanly inside [0, 1] on the closer side
+    mid_frac = ((lo + hi) * 0.5) - math.floor((lo + hi) * 0.5)
+    if mid_frac < 0.5:
+        return [v - lo for v in vals]
+    return [1.0 - (hi - v) for v in vals]
+
+
+def face_triplanar_uvs(face: bmesh.types.BMFace, scale: float = 0.45) -> list[tuple[float, float]]:
+    """Compute continuous per-face triplanar UVs in [0, 1] without per-vertex wrap streaks."""
+    n = face.normal
     anx, any_, anz = abs(n.x), abs(n.y), abs(n.z)
-    if anz >= anx and anz >= any_:
-        u, v = co.x * scale, co.y * scale
-    elif anx >= any_:
-        u, v = co.y * scale, co.z * scale
-    else:
-        u, v = co.x * scale, co.z * scale
-    return (u - math.floor(u), v - math.floor(v))
+    raw_u: list[float] = []
+    raw_v: list[float] = []
+    for loop in face.loops:
+        co = loop.vert.co
+        if anz >= anx and anz >= any_:
+            raw_u.append(co.x * scale)
+            raw_v.append(co.y * scale)
+        elif anx >= any_:
+            raw_u.append(co.y * scale)
+            raw_v.append(co.z * scale)
+        else:
+            raw_u.append(co.x * scale)
+            raw_v.append(co.z * scale)
+    return list(zip(_fit_axis_01(raw_u), _fit_axis_01(raw_v)))
 
 
 def reset_workbench_collection(name: str = "StarPawsExport") -> bpy.types.Collection:
@@ -170,9 +202,8 @@ class HighPolyBuilder:
         self.bm.normal_update()
         for f in self.bm.faces:
             if all(v in vset for v in f.verts):
-                fn = f.normal
-                for loop in f.loops:
-                    su, sv = triplanar_uv(loop.vert.co, fn, uv_scale)
+                uvs = face_triplanar_uvs(f, uv_scale)
+                for loop, (su, sv) in zip(f.loops, uvs):
                     loop[self.uv_layer].uv = tile_uv_from_01(tile, su, sv)
                     loop[self.pbr_layer] = pbr
 
@@ -223,7 +254,8 @@ class HighPolyBuilder:
         for f in self.bm.faces:
             if all(v in vset for v in f.verts):
                 fn = f.normal
-                for loop in f.loops:
+                tri_uvs = None if fit_face_uv else face_triplanar_uvs(f, uv_scale)
+                for idx_l, loop in enumerate(f.loops):
                     lco = loop.vert.co
                     if fit_face_uv:
                         anx, any_, anz = abs(fn.x), abs(fn.y), abs(fn.z)
@@ -242,8 +274,8 @@ class HighPolyBuilder:
                         su = max(0.0, min(1.0, su))
                         sv = max(0.0, min(1.0, sv))
                     else:
-                        su, sv = triplanar_uv(lco, fn, uv_scale)
-                    loop[self.uv_layer].uv = tile_uv_from_01(tile, su, sv, pad=0.025)
+                        su, sv = tri_uvs[idx_l]
+                    loop[self.uv_layer].uv = tile_uv_from_01(tile, su, sv)
                     loop[self.pbr_layer] = pbr
 
         rot = Euler(tuple(math.radians(a) for a in rot_deg), "XYZ").to_matrix().to_4x4()
@@ -252,31 +284,51 @@ class HighPolyBuilder:
 
     def add_lofted_tube(
         self,
-         stations: list[tuple[Vector, tuple[float, float], float]],
+        stations: list[tuple[Vector, tuple[float, float], float]],
         radial_segs: int,
         tile: tuple[int, int],
         pbr: tuple[float, float, float, float],
         cap_ends: bool = True,
-        spiral_uv: float = 0.0,
         v_repeats: float = 1.0,
+        flank_stripe_uv: bool = False,
     ) -> None:
         """Lofts a smooth multi-station elliptical fuselage, horn, sleigh runner, or candy cane!
-        stations = [(center_vec, (rx, rz), roll_or_pitch_rad), ...]
+
+        Uses parallel transport (Bishop frame) to avoid twist kinks, outward CCW winding on
+        both tube sides and caps, and smooth per-corner continuous UVs (zero per-quad pixelation!).
         """
         rings: list[list[bmesh.types.BMVert]] = []
         n_stat = len(stations)
+        is_closed = (not cap_ends) and n_stat >= 3 and (stations[0][0] - stations[-1][0]).length < 1e-4
+
+        prev_tang: Vector | None = None
+        prev_side: Vector | None = None
         for idx, (c, (rx, rz), _) in enumerate(stations):
-            # Tangent along path for local frame
-            p_prev = stations[max(0, idx - 1)][0]
-            p_next = stations[min(n_stat - 1, idx + 1)][0]
-            tang = (p_next - p_prev)
+            if is_closed:
+                p_prev = stations[(idx - 1) % (n_stat - 1)][0]
+                p_next = stations[(idx + 1) % (n_stat - 1)][0]
+            else:
+                p_prev = stations[max(0, idx - 1)][0]
+                p_next = stations[min(n_stat - 1, idx + 1)][0]
+            tang = p_next - p_prev
             if tang.length_squared < 1e-8:
-                tang = Vector((0.0, 1.0, 0.0))
+                tang = prev_tang if prev_tang is not None else Vector((0.0, 1.0, 0.0))
             else:
                 tang.normalize()
-            up_ref = Vector((0.0, 0.0, 1.0)) if abs(tang.z) < 0.92 else Vector((0.0, 1.0, 0.0))
-            side = tang.cross(up_ref).normalized()
+
+            if prev_side is None or prev_tang is None:
+                up_ref = Vector((0.0, 0.0, 1.0)) if abs(tang.z) < 0.92 else Vector((0.0, 1.0, 0.0))
+                side = tang.cross(up_ref).normalized()
+            else:
+                side = prev_tang.rotation_difference(tang) @ prev_side
+                side = side - tang * side.dot(tang)
+                if side.length_squared < 1e-8:
+                    up_ref = Vector((0.0, 0.0, 1.0)) if abs(tang.z) < 0.92 else Vector((0.0, 1.0, 0.0))
+                    side = tang.cross(up_ref)
+                side.normalize()
             up = side.cross(tang).normalized()
+            prev_tang = tang
+            prev_side = side
 
             ring: list[bmesh.types.BMVert] = []
             for s in range(radial_segs):
@@ -285,38 +337,79 @@ class HighPolyBuilder:
                 ring.append(self.bm.verts.new(local_p))
             rings.append(ring)
 
-        created_faces: list[tuple[bmesh.types.BMFace, int, int]] = []
+        # Smooth per-corner UV helper along the tube (aligned to station segments so no quad crosses an integer seam!)
+        n_segs = max(1, n_stat - 1)
+        reps = max(1, int(round(v_repeats)))
+
+        def station_v_interval(i_seg: int) -> tuple[float, float]:
+            va = (i_seg / n_segs) * reps
+            vb = ((i_seg + 1) / n_segs) * reps
+            base = math.floor(va + 1e-7)
+            v0 = va - base
+            v1 = vb - base
+            if v1 > 1.0 + 1e-6:
+                span = vb - va
+                if (1.0 - v0) >= (v1 - 1.0):
+                    return (max(0.0, 1.0 - span), 1.0)
+                return (0.0, min(1.0, span))
+            return (max(0.0, min(1.0, v0)), max(0.0, min(1.0, v1)))
+
+        # Outward CCW side quads: (r0[s], r1[s], r1[ns], r0[ns]) -> normal = +tang x +up = +side (OUTWARD!)
+        side_faces: list[tuple[bmesh.types.BMFace, int, int]] = []
         for i in range(n_stat - 1):
             r0, r1 = rings[i], rings[i + 1]
             for s in range(radial_segs):
                 ns = (s + 1) % radial_segs
                 try:
-                    f = self.bm.faces.new((r0[s], r0[ns], r1[ns], r1[s]))
-                    created_faces.append((f, i, s))
+                    f = self.bm.faces.new((r0[s], r1[s], r1[ns], r0[ns]))
+                    side_faces.append((f, i, s))
                 except ValueError:
                     pass
 
+        # Outward CCW end caps: start cap points -tang, end cap points +tang
+        cap_faces: list[tuple[bmesh.types.BMFace, int, bool]] = []
         if cap_ends and n_stat >= 2:
-            for end_idx, reverse in ((0, True), (n_stat - 1, False)):
+            for end_idx, is_start in ((0, True), (n_stat - 1, False)):
                 c = stations[end_idx][0]
                 cv = self.bm.verts.new(c)
                 ring = rings[end_idx]
                 for s in range(radial_segs):
                     ns = (s + 1) % radial_segs
-                    verts_tri = (ring[ns], ring[s], cv) if reverse else (ring[s], ring[ns], cv)
+                    verts_tri = (ring[s], ring[ns], cv) if is_start else (ring[ns], ring[s], cv)
                     try:
                         f = self.bm.faces.new(verts_tri)
-                        created_faces.append((f, end_idx, s))
+                        cap_faces.append((f, s, is_start))
                     except ValueError:
                         pass
 
         self.bm.normal_update()
-        for f, i_stat, s_seg in created_faces:
-            for loop in f.loops:
-                # Smooth cylindrical UV with optional candy-cane spiral twist!
-                u_frac = ((s_seg / radial_segs) + (i_stat / max(1, n_stat - 1)) * spiral_uv) % 1.0
-                v_frac = ((i_stat / max(1, n_stat - 1)) * v_repeats) % 1.0
-                loop[self.uv_layer].uv = tile_uv_from_01(tile, u_frac, v_frac)
+        for f, i_stat, s_seg in side_faces:
+            v0, v1 = station_v_interval(i_stat)
+            if flank_stripe_uv:
+                # Fuselage livery mode: nose-to-tail maps along U, circumference maps V cleanly
+                # so the horizontal gold racing stripe (V=0.5) runs smoothly along BOTH flanks!
+                th0 = (s_seg / radial_segs) * math.tau
+                th1 = ((s_seg + 1) / radial_segs) * math.tau
+                fv0 = 0.5 - 0.5 * math.sin(th0)
+                fv1 = 0.5 - 0.5 * math.sin(th1)
+                corner_uvs = [(v0, fv0), (v1, fv0), (v1, fv1), (v0, fv1)]
+            else:
+                u0 = s_seg / radial_segs
+                u1 = (s_seg + 1) / radial_segs
+                corner_uvs = [(u0, v0), (u0, v1), (u1, v1), (u1, v0)]
+            for loop, (su, sv) in zip(f.loops, corner_uvs):
+                loop[self.uv_layer].uv = tile_uv_from_01(tile, su, sv)
+                loop[self.pbr_layer] = pbr
+
+        for f, s_seg, is_start in cap_faces:
+            th0 = (s_seg / radial_segs) * math.tau
+            th1 = ((s_seg + 1) / radial_segs) * math.tau
+            c0 = (0.5 + 0.28 * math.cos(th0), 0.5 + 0.28 * math.sin(th0))
+            c1 = (0.5 + 0.28 * math.cos(th1), 0.5 + 0.28 * math.sin(th1))
+            cc = (0.5, 0.5)
+            cap_uvs = [c0, c1, cc] if is_start else [c1, c0, cc]
+            for loop, (su, sv) in zip(f.loops, cap_uvs):
+                loop[self.uv_layer].uv = tile_uv_from_01(tile, su, sv)
                 loop[self.pbr_layer] = pbr
 
     def add_cyl(
@@ -341,10 +434,44 @@ class HighPolyBuilder:
             depth=depth,
         )
         verts = res["verts"]
+        vset = set(verts)
+
+        # Assign smooth local cylindrical UVs BEFORE rotating/translating into world space!
+        self.bm.normal_update()
+        inv_depth = 1.0 / max(depth, 1e-4)
+        max_r = max(r1, r2, 1e-4)
+        for f in self.bm.faces:
+            if not all(v in vset for v in f.verts):
+                continue
+            fn = f.normal
+            if abs(fn.z) > 0.72:
+                # Top or bottom cap: clean radial disc projection
+                for loop in f.loops:
+                    co = loop.vert.co
+                    su = 0.5 + (co.x / max_r) * 0.38
+                    sv = 0.5 + (co.y / max_r) * 0.38
+                    loop[self.uv_layer].uv = tile_uv_from_01(tile, su, sv)
+                    loop[self.pbr_layer] = pbr
+            else:
+                # Cylindrical wall: unwrap angles continuously per face so seam quad goes u0 -> 1.0!
+                raw_u: list[float] = []
+                raw_v: list[float] = []
+                for loop in f.loops:
+                    co = loop.vert.co
+                    ang = math.atan2(co.y, co.x)
+                    if ang < 0.0:
+                        ang += math.tau
+                    raw_u.append(ang / math.tau)
+                    raw_v.append(max(0.0, min(1.0, co.z * inv_depth + 0.5)))
+                if max(raw_u) - min(raw_u) > 0.5:
+                    raw_u = [u + 1.0 if u < 0.5 else u for u in raw_u]
+                for loop, su, sv in zip(f.loops, raw_u, raw_v):
+                    loop[self.uv_layer].uv = tile_uv_from_01(tile, su, sv)
+                    loop[self.pbr_layer] = pbr
+
         rot = Euler(tuple(math.radians(a) for a in rot_deg), "XYZ").to_matrix().to_4x4()
         mat = Matrix.Translation(Vector(center)) @ rot
         bmesh.ops.transform(self.bm, matrix=mat, verts=verts)
-        self._assign_surface(verts, tile, pbr, uv_scale=uv_scale)
 
     def add_sculpt_sphere(
         self,
@@ -400,9 +527,8 @@ class HighPolyBuilder:
         self.bm.normal_update()
         for f in self.bm.faces:
             if all(v in vset for v in f.verts):
-                fn = f.normal
-                for loop in f.loops:
-                    su, sv = triplanar_uv(loop.vert.co, fn, uv_scale)
+                uvs = face_triplanar_uvs(f, uv_scale)
+                for loop, (su, sv) in zip(f.loops, uvs):
                     loop[self.uv_layer].uv = tile_uv_from_01(tile, su, sv)
                     vao = ao_per_vert.get(loop.vert, pbr[3])
                     loop[self.pbr_layer] = (pbr[0], pbr[1], pbr[2], vao)
@@ -634,72 +760,68 @@ def build_kasimir_pilot(col: bpy.types.Collection, preview_pos: tuple[float, flo
         span_z = max(max_z - min_z, 1e-4)
 
         for f in part_bm.faces:
-            fn = f.normal
-            for loop in f.loops:
-                wco = loop.vert.co
-                su, sv = triplanar_uv(wco, fn, 3.6)
-                tile = H_FUR_GREY
-                # (metallic, roughness, emissive, ao)
-                pbr = (0.02, 0.72, 0.0, 1.0)
+            # Determine tile per face (centroid) so triangles NEVER stretch UVs across different atlas tiles!
+            tri_uvs = face_triplanar_uvs(f, 3.6)
+            tile = H_FUR_GREY
+            pbr = (0.02, 0.72, 0.0, 1.0)
+            if bname == "Kasimir_Head":
+                lco = head_mw_inv @ f.calc_center_median()
+                ax = abs(lco.x)
+                in_muzzle = (lco.y < -0.045) and (lco.z < -0.01) and (ax < 0.145 - lco.z * 0.25)
+                in_blaze = (lco.y < -0.06) and (-0.02 <= lco.z <= 0.145) and (ax < max(0.018, 0.058 - (lco.z + 0.01) * 0.23))
+                in_inner_ear = (lco.z > 0.145) and (lco.y < -0.015) and (0.048 < ax < 0.145)
+                if in_inner_ear:
+                    tile, pbr = H_PINK, (0.0, 0.55, 0.0, 0.92)
+                elif in_muzzle or in_blaze:
+                    tile, pbr = H_FUR_WHITE, (0.02, 0.68, 0.02, 1.0)
+                else:
+                    tile, pbr = H_FUR_GREY, (0.04, 0.70, 0.0, 1.0)
+            elif bname == "Kasimir_CheekTufts":
+                tile, pbr = H_FUR_WHITE, (0.02, 0.72, 0.0, 0.96)
+            elif bname == "Kasimir_EarTufts":
+                tile, pbr = H_FUR_GREY, (0.02, 0.72, 0.0, 0.96)
+            elif bname == "Kasimir_Nose":
+                tile, pbr = H_PINK, (0.05, 0.28, 0.02, 1.0)
+            elif "Sclera" in bname:
+                tile, pbr = H_FUR_WHITE, (0.05, 0.12, 0.08, 1.0)
+            elif "UpperLid" in bname:
+                tile, pbr = H_COLLAR, (0.05, 0.45, 0.0, 0.85)
+            elif bname == "Kasimir_Collar":
+                tile, pbr = H_COLLAR, (0.25, 0.36, 0.0, 0.95)
+            elif bname in ("Kasimir_Collar_Studs", "Kasimir_Tag_Loop"):
+                tile, pbr = H_SLEIGH_IVORY, (0.92, 0.18, 0.05, 1.0)
+            elif bname == "Kasimir_SAP_Frame":
+                tile, pbr = H_SAP_PANEL, (0.75, 0.22, 0.15, 1.0)
+            elif bname == "Santa_Hat_Cone":
+                tile, pbr = H_HAT_RED, (0.02, 0.62, 0.04, 1.0)
+            elif bname in ("Santa_Hat_Cuff", "Santa_Hat_Pom"):
+                tile, pbr = H_SHERPA, (0.0, 0.85, 0.06, 1.0)
 
-                if bname == "Kasimir_Head":
-                    lco = head_mw_inv @ wco
-                    ax = abs(lco.x)
-                    in_muzzle = (lco.y < -0.045) and (lco.z < -0.01) and (ax < 0.145 - lco.z * 0.25)
-                    in_blaze = (lco.y < -0.06) and (-0.02 <= lco.z <= 0.145) and (ax < max(0.018, 0.058 - (lco.z + 0.01) * 0.23))
-                    in_inner_ear = (lco.z > 0.145) and (lco.y < -0.015) and (0.048 < ax < 0.145)
-                    if in_inner_ear:
-                        tile = H_PINK
-                        pbr = (0.0, 0.55, 0.0, 0.92)
-                    elif in_muzzle or in_blaze:
-                        tile = H_FUR_WHITE
-                        pbr = (0.02, 0.68, 0.02, 1.0)
-                    else:
-                        tile = H_FUR_GREY
-                        pbr = (0.04, 0.70, 0.0, 1.0)
-                elif bname == "Kasimir_CheekTufts":
-                    tile, pbr = H_FUR_WHITE, (0.02, 0.72, 0.0, 0.96)
-                elif bname == "Kasimir_EarTufts":
-                    tile, pbr = H_FUR_GREY, (0.02, 0.72, 0.0, 0.96)
-                elif bname == "Kasimir_Nose":
-                    tile, pbr = H_PINK, (0.05, 0.28, 0.02, 1.0)
-                elif "Sclera" in bname:
-                    tile, su, sv, pbr = H_FUR_WHITE, 0.5, 0.5, (0.05, 0.12, 0.08, 1.0)
+            for loop, (su, sv) in zip(f.loops, tri_uvs):
+                wco = loop.vert.co
+                if "Sclera" in bname:
+                    loop[p_uv].uv = tile_uv_from_01(H_FUR_WHITE, 0.5, 0.5)
+                    loop[p_pbr] = pbr
                 elif "Iris" in bname:
                     u_eye = (wco.x - min_x) / span_x
                     v_eye = 1.0 - ((wco.z - min_z) / span_z)
                     loop[p_uv].uv = tile_uv_from_01(H_IRIS, u_eye, v_eye, pad=0.03)
                     loop[p_pbr] = (0.10, 0.06, 0.22, 1.0)
-                    continue
                 elif "Pupil" in bname:
                     # Center of H_IRIS tile is jet-black pupil + upper-left studio catchlight!
                     u_p = 0.32 + ((wco.x - min_x) / span_x) * 0.36
                     v_p = 0.32 + (1.0 - ((wco.z - min_z) / span_z)) * 0.36
                     loop[p_uv].uv = tile_uv_from_01(H_IRIS, u_p, v_p, pad=0.03)
                     loop[p_pbr] = (0.08, 0.04, 0.05, 1.0)
-                    continue
-                elif "UpperLid" in bname:
-                    tile, pbr = H_COLLAR, (0.05, 0.45, 0.0, 0.85)
-                elif bname == "Kasimir_Collar":
-                    tile, pbr = H_COLLAR, (0.25, 0.36, 0.0, 0.95)
-                elif bname in ("Kasimir_Collar_Studs", "Kasimir_Tag_Loop"):
-                    tile, pbr = H_SLEIGH_IVORY, (0.92, 0.18, 0.05, 1.0)
-                elif bname == "Kasimir_SAP_Frame":
-                    tile, pbr = H_SAP_PANEL, (0.75, 0.22, 0.15, 1.0)
                 elif bname == "Kasimir_SAP_Plate":
                     # Direct upright "SAP" badge projection on front face!
                     u_sap = (wco.x - min_x) / span_x
                     v_sap = 1.0 - ((wco.z - min_z) / span_z)
                     loop[p_uv].uv = tile_uv_from_01(H_SAP_BADGE, u_sap, v_sap, pad=0.04)
                     loop[p_pbr] = (0.35, 0.18, 0.42, 1.0)
-                    continue
-                elif bname == "Santa_Hat_Cone":
-                    tile, pbr = H_HAT_RED, (0.02, 0.62, 0.04, 1.0)
-                elif bname in ("Santa_Hat_Cuff", "Santa_Hat_Pom"):
-                    tile, pbr = H_SHERPA, (0.0, 0.85, 0.06, 1.0)
-
-                loop[p_uv].uv = tile_uv_from_01(tile, su, sv)
-                loop[p_pbr] = pbr
+                else:
+                    loop[p_uv].uv = tile_uv_from_01(tile, su, sv)
+                    loop[p_pbr] = pbr
 
         tmp_m = bpy.data.meshes.new("TmpKasPart")
         part_bm.to_mesh(tmp_m)
@@ -765,7 +887,7 @@ def build_sleigh_fighter(col: bpy.types.Collection, preview_pos: tuple[float, fl
         (Vector((0.0, 1.65, 0.04)), (0.46, 0.31), 0.0),
         (Vector((0.0, 1.98, 0.03)), (0.36, 0.24), 0.0),
     ]
-    hb.add_lofted_tube(fuselage_stations, 24, H_SLEIGH_RED, hull_red, v_repeats=2.5)
+    hb.add_lofted_tube(fuselage_stations, 28, H_SLEIGH_RED, hull_red, v_repeats=2.0, flank_stripe_uv=True)
 
     # Golden sculpted nosecone spear & dorsal ivory spine
     hb.add_cyl(20, 0.18, 0.02, 0.72, center=(0.0, -2.42, -0.05), rot_deg=(90.0, 0.0, 0.0), tile=H_GOLD, pbr=gold_mat)
@@ -812,8 +934,8 @@ def build_sleigh_fighter(col: bpy.types.Collection, preview_pos: tuple[float, fl
         # Smoothly Lofted Curved Golden Sleigh Runners with Ornamental Front Scroll!
         runner_pts: list[tuple[Vector, tuple[float, float], float]] = []
         # Rear kick-up -> flat glide rail -> graceful 210-degree front sleigh curl!
-        for k in range(18):
-            t = k / 17.0
+        for k in range(19):
+            t = k / 18.0
             y = 1.55 - t * 2.85
             z = -0.54 + (0.14 if k == 0 else 0.0)
             runner_pts.append((Vector((side * 0.64, y, z)), (0.055, 0.065), 0.0))
@@ -824,7 +946,7 @@ def build_sleigh_fighter(col: bpy.types.Collection, preview_pos: tuple[float, fl
             z = cz + math.sin(ang) * 0.32
             r_tap = max(0.025, 0.055 * (1.0 - k / 16.0))
             runner_pts.append((Vector((side * 0.64, y, z)), (r_tap, r_tap), 0.0))
-        hb.add_lofted_tube(runner_pts, 12, H_GOLD, gold_mat, v_repeats=3.0)
+        hb.add_lofted_tube(runner_pts, 14, H_GOLD, gold_mat, v_repeats=3.0)
 
         # Diagonal aerodynamic struts linking fuselage to golden sleigh runners
         for sy in (-0.72, 0.88):
@@ -859,7 +981,7 @@ def _add_curved_horn(
     sweep_up: float = 1.0,
 ) -> None:
     pts: list[tuple[Vector, tuple[float, float], float]] = []
-    steps = 14
+    steps = 15
     for i in range(steps):
         t = i / (steps - 1)
         x = base.x + side * (math.sin(t * 1.45) * length * 0.58)
@@ -867,7 +989,7 @@ def _add_curved_horn(
         z = base.z + (t ** 0.82) * length * 0.75 * sweep_up
         r = max(0.018, base_r * ((1.0 - t) ** 0.88))
         pts.append((Vector((x, y, z)), (r, r * 0.92), 0.0))
-    hb.add_lofted_tube(pts, 12, K_HORN, (0.08, 0.52, 0.0, 1.0), v_repeats=2.5)
+    hb.add_lofted_tube(pts, 14, K_HORN, (0.08, 0.52, 0.0, 1.0), v_repeats=2.0)
 
 
 def build_krampus_raider(col: bpy.types.Collection, preview_pos: tuple[float, float, float]) -> bpy.types.Object:
@@ -1026,7 +1148,7 @@ def build_candy_cane(col: bpy.types.Collection, preview_pos: tuple[float, float,
         z = hook_cz + math.sin(ang) * hook_R
         cane_pts.append((Vector((x, 0.0, z)), (0.145, 0.145), 0.0))
 
-    hb.add_lofted_tube(cane_pts, 20, H_CANDY_SWIRL, glaze, spiral_uv=2.2, v_repeats=3.2)
+    hb.add_lofted_tube(cane_pts, 24, H_CANDY_SWIRL, glaze, v_repeats=3.0)
 
     # Smooth 28-segment circular golden halo + 8 holiday star points!
     halo_pts: list[tuple[Vector, tuple[float, float], float]] = []
@@ -1034,7 +1156,7 @@ def build_candy_cane(col: bpy.types.Collection, preview_pos: tuple[float, float,
     for i in range(29):
         a = (i / 28.0) * math.tau
         halo_pts.append((Vector((math.cos(a) * ring_R, 0.0, math.sin(a) * ring_R)), (0.055, 0.055), 0.0))
-    hb.add_lofted_tube(halo_pts, 10, H_GOLD, halo_gold, cap_ends=False, v_repeats=4.0)
+    hb.add_lofted_tube(halo_pts, 12, H_GOLD, halo_gold, cap_ends=False, v_repeats=4.0)
 
     for i in range(8):
         a = (i / 8.0) * math.tau

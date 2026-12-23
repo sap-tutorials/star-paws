@@ -1,5 +1,5 @@
-const ASSET_VER = "20261222v42";
-import init, { StarPawsEngine } from "/pkg/star_paws.js?v=20261222v42";
+const ASSET_VER = "20261223v43";
+import init, { StarPawsEngine } from "/pkg/star_paws.js?v=20261223v43";
 
 const MODEL_SLUGS = [
   "kasimir_pilot",
@@ -61,7 +61,7 @@ async function boot() {
       engine.upload_model(slug, buf);
     }),
   ]);
-  statusEl.textContent = "v4.2 • Cartoon Squadron Livery";
+  statusEl.textContent = "v4.3 • Smooth MSAA Cartoon HD";
 
   // State for Co-Pilot Roster UI
   let selectedIndex = 0;
